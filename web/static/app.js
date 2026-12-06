@@ -37,7 +37,8 @@ let game;
 function makeGame(size, komi, rules) {
   return { size, komi, rules, root: new Node(null, null), cur: null,
            setup: { B: [], W: [] }, pl: null, info: {},
-           key: 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8) };
+           key: 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+           moveOffset: 0 };   // moves played before our record starts (screen sync)
 }
 
 const opp = (c) => (c === 'B' ? 'W' : 'B');
@@ -446,7 +447,7 @@ function renderQuality() {
   bad.sort((a, b) => (prefs.qualBy === 'winrate' ? b.ev.wrLoss - a.ev.wrLoss : b.ev.scoreLoss - a.ev.scoreLoss));
   $('#worst').innerHTML = bad.slice(0, 15).map(({ i, nd, ev }) =>
     `<button data-qi="${i}"><span class="badge" style="background:${QUAL[ev.cls].color}">${QUAL[ev.cls].name}</span>` +
-    `第 ${i} 手 ${nd.move.c === 'B' ? '⚫' : '⚪'} ${toGtp(nd.move)}` +
+    `第 ${i + game.moveOffset} 手 ${nd.move.c === 'B' ? '⚫' : '⚪'} ${toGtp(nd.move)}` +
     `<span class="loss">${lossText(ev)}${ev.best ? ' · AI ' + ev.best : ''}</span></button>`).join('');
 }
 $('#worst').addEventListener('click', (e) => {
@@ -581,7 +582,8 @@ function renderPanel() {
   const path = pathTo(cur), moveNum = path.length - 1;
   const mv = cur.move;
   $('#moveNo').textContent = moveNum === 0 ? '開局' :
-    `第 ${moveNum} 手 · ${mv.c === 'B' ? '黑' : '白'} ${toGtp(mv) === 'pass' ? '虛手' : toGtp(mv)}`;
+    `第 ${moveNum + game.moveOffset} 手 · ${mv.c === 'B' ? '黑' : '白'} ${toGtp(mv) === 'pass' ? '虛手' : toGtp(mv)}`;
+  if (moveNum === 0 && game.moveOffset) $('#moveNo').textContent = `第 ${game.moveOffset} 手（同步起點）`;
 
   // evaluation
   const vs = $('#vbScore');
@@ -953,7 +955,7 @@ function gamePayload() {
   return {
     meta: { title, moves },
     // v2: `an` = main-model results, `pre` = preliminary (b10) results
-    record: { v: 2, sgf: toSGF(), an: nodes.map((n) => packAn(n.analysis)), pre: nodes.map((n) => packAn(n.pre)), cur: nodes.indexOf(game.cur) },
+    record: { v: 2, sgf: toSGF(), an: nodes.map((n) => packAn(n.analysis)), pre: nodes.map((n) => packAn(n.pre)), cur: nodes.indexOf(game.cur), moveOffset: game.moveOffset || 0 },
   };
 }
 let dirty = false, saveTimer = null;
@@ -998,6 +1000,7 @@ function loadRecord(key, rec, msg) {
     (rec.pre || []).forEach((p, i) => { if (nodes[i] && p) nodes[i].pre = unpackAn(p); });
   }
   game.cur = nodes[rec.cur] || game.root;
+  game.moveOffset = rec.moveOffset || 0;
   afterGameChange();
   if (msg) toast(msg);
   startBatch(true);   // fills in only the moves that still lack analysis
@@ -1038,10 +1041,15 @@ async function deleteHistory() {
    them here as `live` events: { liveId, moves: "73,288,…", info: {pb, pw, komi, …} }.
    Each move is a point index: row * size + col, counted from the top-left. */
 let liveState = null;
-const liveKey = (s) => 'golaxy-' + s.liveId;
+let screenRunning = false, screenAutoOpen = false;
+// 星陣: key "golaxy-<id>" (kept for saved games); screen sync: liveId is already "screen-<time>".
+const liveKey = (s) => (s.source === 'golaxy' ? 'golaxy-' + s.liveId : s.liveId);
 const isLiveGame = () => !!liveState && !!game && game.key === liveKey(liveState);
 function liveMoves(s) {
   const n = +s.info.boardSize || 19;
+  if (Array.isArray(s.moves)) {   // screen sync: [["B", index], …] with explicit colours
+    return s.moves.map(([c, i]) => ({ c, x: i % n, y: Math.floor(i / n) }));
+  }
   let c = (+s.info.handicap || 0) > 1 ? 'W' : 'B';
   return (s.moves ? s.moves.split(',') : []).filter((v) => v !== '').map((v) => {
     const i = +v;
@@ -1063,6 +1071,12 @@ function liveInfo(s) {
 function onLive(s) {
   liveState = s;
   if (isLiveGame()) applyLive(s, false);
+  // Screen sync: open the first session automatically, and follow a restarted session
+  // if we were already watching a screen-sync game.
+  else if (s.source === 'screen' && (screenAutoOpen || (screenRunning && String(game.key).startsWith('screen-')))) {
+    screenAutoOpen = false;
+    openLive();
+  }
   renderLiveBar();
 }
 /* Merge the live move list into the tree. Live moves always become the main line
@@ -1095,25 +1109,37 @@ async function openLive() {
   } else {
     const n = +s.info.boardSize || 19;
     const k = parseFloat(s.info.komi);
-    const komi = isFinite(k) ? Math.round(k * 2) / 2 : 7.5;
-    const rules = RULES_MAP[String(s.info.rule || '').toLowerCase()] || 'chinese';
+    const komi = isFinite(k) ? Math.round(k * 2) / 2 : (s.source === 'screen' ? prefs.komi : 7.5);
+    const rules = RULES_MAP[String(s.info.rule || '').toLowerCase()] || (s.source === 'screen' ? prefs.rules : 'chinese');
     game = makeGame(n, komi, rules);
     game.key = key;
-    const h = +s.info.handicap || 0;
-    if (h > 1) { game.setup.B = handicapPoints(n, h); game.pl = 'W'; }
+    if (s.setup) {   // screen sync starts from the position on screen
+      const xy = (i) => [i % n, Math.floor(i / n)];
+      game.setup.B = s.setup.B.map(xy);
+      game.setup.W = s.setup.W.map(xy);
+      game.pl = s.firstColor || null;
+      game.info.GN = (s.info.name && s.info.name !== '畫面同步' ? s.info.name + ' · ' : '畫面同步 ') + new Date().toLocaleString();
+      game.moveOffset = +s.info.startMove || 0;   // 野狐 was at this move when sync began
+    } else {
+      const h = +s.info.handicap || 0;
+      if (h > 1) { game.setup.B = handicapPoints(n, h); game.pl = 'W'; }
+    }
     game.cur = game.root;
     afterGameChange();
   }
   applyLive(s, true);
-  toast(`已開啟星陣直播：${s.info.pb} vs ${s.info.pw}`);
+  toast(s.source === 'screen' ? '已開始畫面同步（從目前盤面開始記錄）' : `已開啟星陣直播：${s.info.pb} vs ${s.info.pw}`);
 }
 function renderLiveBar() {
   const bar = $('#liveBar'), s = liveState;
   if (!s || !game) { bar.hidden = true; return; }
   bar.hidden = false;
-  const i = s.info, who = `${i.pb} vs ${i.pw}`;
+  const i = s.info, screen = s.source === 'screen';
+  const who = screen ? '畫面同步' : `${i.pb} vs ${i.pw}`;
   const ended = !!i.gameResult;
-  const stale = !ended && Date.now() / 1000 - s.updated > 90;
+  // Screen sync only publishes on change, so "no news" is not a sign of trouble there.
+  const stale = !ended && !screen && Date.now() / 1000 - s.updated > 90;
+  if (screen && !screenRunning) { bar.hidden = true; return; }
   bar.classList.toggle('ended', ended);
   bar.classList.toggle('stale', stale);
   const btn = $('#liveBtn');
@@ -1121,16 +1147,153 @@ function renderLiveBar() {
     const tipNo = game.liveTip ? pathTo(game.liveTip).length - 1 : 0;
     $('#liveText').textContent = ended ? `直播已結束：${who} · ${i.gameResult}`
       : stale ? `星陣同步中斷（請保持星陣直播頁開著）· ${who}`
+      : screen ? `畫面同步中 · 第 ${tipNo + game.moveOffset} 手`
       : `星陣直播：${who} · 第 ${tipNo} 手`;
     btn.textContent = '跳到最新';
     btn.hidden = !game.liveTip || game.cur === game.liveTip;
   } else {
-    $('#liveText').textContent = `星陣${ended ? '直播已結束' : '直播中'}：${who} · 第 ${i.moveNum} 手`;
+    $('#liveText').textContent = screen ? `畫面同步中 · 第 ${i.moveNum} 手`
+      : `星陣${ended ? '直播已結束' : '直播中'}：${who} · 第 ${i.moveNum} 手`;
     btn.textContent = '開啟';
     btn.hidden = false;
   }
 }
 setInterval(renderLiveBar, 5000);
+
+// ------------------------------------------------------------------ screen sync (野狐 / 騰訊 desktop programs)
+/* server.py captures the 野狐 WINDOW directly (works while it is covered by other windows,
+   not when minimized), finds the board, and publishes `live` events (source "screen"),
+   handled by the live-sync code above. */
+let detectImg = null, dragFrom = null, dragBox = null;
+async function postJSON(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+async function refreshScreenState() {
+  let s;
+  try { s = await (await fetch('/api/screen/state')).json(); } catch (e) { return; }
+  screenRunning = !!s.running;
+  const btn = $('#btnScreen');
+  btn.disabled = !s.calibrated || s.status === 'unavailable';
+  btn.textContent = s.running ? '停止同步' : '開始同步';
+  const st = $('#screenStatus');
+  if (s.status === 'unavailable') st.textContent = '這台電腦無法使用畫面同步。';
+  else if (!s.calibrated) st.textContent = '開著野狐的觀戰畫面，按「偵測野狐」。野狐可以被這個網頁蓋住，但不要縮小。';
+  else if (!s.running) st.textContent = '已找到野狐的棋盤，按「開始同步」。';
+  else st.textContent = s.detail || '同步中';
+  st.style.color = !s.running ? '' : s.status === 'replay' ? 'var(--accent)' : s.status !== 'running' ? 'var(--warn)' : '';
+  renderLiveBar();
+}
+setInterval(() => { if (screenRunning || !$('#screenDlg').open) refreshScreenState(); }, 2000);
+
+function drawShotRect(el, b) {
+  Object.assign(el.style, { left: b.x + 'px', top: b.y + 'px', width: b.w + 'px', height: b.h + 'px' });
+  el.hidden = false;
+}
+/* Show the captured 野狐 window with the detected grid outlined. */
+async function showDetectResult(res) {
+  const img = $('#shotImg');
+  const r = await fetch('/api/screen/preview');
+  if (r.ok) {
+    const url = URL.createObjectURL(await r.blob());
+    await new Promise((ok) => { img.onload = ok; img.src = url; });
+    URL.revokeObjectURL(url);
+  }
+  $('#shotWrap').hidden = false;
+  detectImg = res.image;
+  $('#shotBox').hidden = true;
+  const s = img.getBoundingClientRect().width / res.image.w, g = res.grid, n = g.size;
+  drawShotRect($('#shotGrid'), { x: g.x0 * s, y: g.y0 * s, w: (g.x1 - g.x0) * s, h: (g.y1 - g.y0) * s });
+  const lm = res.last != null ? `，最後一手 ${LET[res.last % n]}${n - Math.floor(res.last / n)}` : '';
+  const where = res.window.room || res.window.title || res.window.exe, at = res.window.move != null ? `（第 ${res.window.move} 手）` : '';
+  $('#detectMsg').textContent = `找到「${where}」${at}的 ${n} 路棋盤：黑 ${res.black}、白 ${res.white}${lm}` +
+    (res.unknown ? `；有 ${res.unknown} 個點看不清楚` : '') +
+    (res.restored ? '。野狐原本是縮小的，已幫你還原到其他視窗後面（之後請不要縮小它）' : '');
+  $('#manualHint').hidden = false;
+  $('#manualBtn').hidden = false;
+  $('#manualBtn').disabled = true;
+  $('#screenStartBtn').disabled = false;
+  refreshScreenState();
+}
+async function detectFox(hwnd) {
+  $('#detectMsg').textContent = '偵測中…';
+  $('#screenStartBtn').disabled = true;
+  $('#winPick').hidden = true;
+  try {
+    const body = { size: +$('#screenSize').value };
+    if (hwnd != null) body.hwnd = hwnd;
+    const res = await postJSON('/api/screen/detect', body);
+    if (!res.found) {   // no 野狐 window: let the user pick one
+      $('#shotWrap').hidden = true;
+      $('#manualHint').hidden = true; $('#manualBtn').hidden = true;
+      const list = $('#winList');
+      list.innerHTML = '';
+      for (const w of res.windows) list.add(new Option(`${w.title}（${w.exe || '?'}）`, w.hwnd));
+      $('#winPick').hidden = !res.windows.length;
+      $('#detectMsg').textContent = res.windows.length
+        ? '沒有找到野狐的視窗。請先開啟野狐觀戰畫面再按「重新偵測」，或從清單選擇要同步的視窗：'
+        : '沒有找到任何可以同步的視窗，請先開啟野狐。';
+      return;
+    }
+    await showDetectResult(res);
+  } catch (e) {
+    $('#shotWrap').hidden = true;
+    $('#manualHint').hidden = true; $('#manualBtn').hidden = true;
+    $('#detectMsg').textContent = '偵測失敗：' + e.message;
+  }
+}
+// Fallback: drag a box around the board on the preview.
+function shotPoint(e) {
+  const r = $('#shotImg').getBoundingClientRect();
+  return { x: Math.max(0, Math.min(r.width, e.clientX - r.left)), y: Math.max(0, Math.min(r.height, e.clientY - r.top)) };
+}
+$('#shotWrap').addEventListener('mousedown', (e) => { if (detectImg) { dragFrom = shotPoint(e); e.preventDefault(); } });
+window.addEventListener('mousemove', (e) => {
+  if (!dragFrom) return;
+  const p = shotPoint(e);
+  dragBox = { x: Math.min(p.x, dragFrom.x), y: Math.min(p.y, dragFrom.y), w: Math.abs(p.x - dragFrom.x), h: Math.abs(p.y - dragFrom.y) };
+  drawShotRect($('#shotBox'), dragBox);
+});
+window.addEventListener('mouseup', () => {
+  if (!dragFrom) return;
+  dragFrom = null;
+  $('#manualBtn').disabled = !(dragBox && dragBox.w > 40 && dragBox.h > 40);
+});
+async function manualCalibrate() {
+  const s = detectImg.w / $('#shotImg').getBoundingClientRect().width;
+  const box = [dragBox.x, dragBox.y, dragBox.w, dragBox.h].map((v) => Math.round(v * s));
+  $('#detectMsg').textContent = '偵測中…';
+  try { await showDetectResult(await postJSON('/api/screen/calibrate', { box, size: +$('#screenSize').value })); }
+  catch (e) { $('#detectMsg').textContent = '偵測失敗：' + e.message; }
+}
+async function startScreen() {
+  try {
+    screenAutoOpen = true;
+    prefs.screenReplay = $('#replayOpt').checked;
+    savePrefs();
+    await postJSON('/api/screen/start', { replay: prefs.screenReplay });
+    screenRunning = true;
+    $('#screenDlg').close();
+  } catch (e) { screenAutoOpen = false; toast('無法開始同步：' + e.message); }
+  refreshScreenState();
+}
+async function toggleScreen() {
+  if (screenRunning) {
+    await postJSON('/api/screen/stop').catch(() => {});
+    screenRunning = false;
+    toast('已停止畫面同步');
+  } else return startScreen();
+  refreshScreenState();
+}
+$('#replayOpt').checked = prefs.screenReplay !== false;
+$('#redetectBtn').addEventListener('click', () => detectFox());
+$('#winPickBtn').addEventListener('click', () => { if ($('#winList').value) detectFox(+$('#winList').value); });
+$('#manualBtn').addEventListener('click', manualCalibrate);
+$('#screenStartBtn').addEventListener('click', startScreen);
+$('#screenClose').addEventListener('click', () => $('#screenDlg').close());
+refreshScreenState();
 
 // ------------------------------------------------------------------ board themes
 /* Wood textures are drawn procedurally (no image files): straight, fine "柾目" grain,
@@ -1260,6 +1423,8 @@ const ACTIONS = {
   open: () => $('#fileInput').click(),
   paste: () => { $('#pasteText').value = ''; $('#pasteDlg').showModal(); },
   save: download, batch: startBatch, delHistory: deleteHistory, live: openLive,
+  screenSetup: () => { $('#screenDlg').showModal(); detectFox(); },
+  screenToggle: toggleScreen,
 };
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-act]');

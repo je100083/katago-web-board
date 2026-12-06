@@ -103,6 +103,15 @@
     </section>
 
     <section class="card">
+      <div class="card-title">畫面同步 <span class="hint">野狐、騰訊等電腦程式</span></div>
+      <div class="btn-row">
+        <button data-act="screenSetup">偵測野狐</button>
+        <button data-act="screenToggle" id="btnScreen" disabled>開始同步</button>
+      </div>
+      <div id="screenStatus" class="hint small">開著野狐的觀戰畫面就好（可以被這個網頁蓋住，但不要縮小）。</div>
+    </section>
+
+    <section class="card">
       <div class="card-title">設定</div>
       <div class="grid2">
         <label>模型<select id="model"></select></label>
@@ -191,6 +200,32 @@
       <button value="ok" class="primary">開始</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="screenDlg" class="wide">
+  <h3>偵測野狐</h3>
+  <div class="btn-row">
+    <button id="redetectBtn">重新偵測</button>
+    <label class="inline">路數 <select id="screenSize"><option>19</option><option>13</option><option>9</option></select></label>
+    <span id="detectMsg" class="hint"></span>
+  </div>
+  <div id="winPick" class="btn-row" hidden>
+    <select id="winList"></select>
+    <button id="winPickBtn">偵測這個視窗</button>
+  </div>
+  <p id="manualHint" class="hint small" hidden>如果綠框沒有對準棋盤：在下面的畫面上<strong>拖曳一個框把棋盤包起來</strong>，再按「用框選的範圍」。</p>
+  <div class="shot-wrap" id="shotWrap" hidden>
+    <img id="shotImg" alt="">
+    <div id="shotBox" class="shot-box" hidden></div>
+    <div id="shotGrid" class="shot-grid" hidden></div>
+  </div>
+  <label class="inline replay-opt"><input type="checkbox" id="replayOpt" checked>
+    開始時先讀取前面的手順（只在觀戰時；野狐會自動從第 1 手快速重播一次，每手約 1 秒，讀完自動回到最新一手）</label>
+  <div class="dlg-btns">
+    <button id="manualBtn" hidden disabled>用框選的範圍</button>
+    <button id="screenStartBtn" class="primary" disabled>開始同步</button>
+    <button id="screenClose">關閉</button>
+  </div>
 </dialog>
 
 <input type="file" id="fileInput" accept=".sgf,text/plain" hidden>

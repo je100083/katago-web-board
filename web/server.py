@@ -179,13 +179,17 @@ def update_live(data):
         raise ValueError("bad live payload")
     keep = ("name", "pb", "pw", "boardSize", "handicap", "rule", "komi", "moveNum",
             "gameResult", "liveStatus", "startTime")
-    state = {
+    publish_live({
         "source": "golaxy", "liveId": live_id, "moves": moves,
         "info": {k: info.get(k) for k in keep},
         "updated": time.time(),
-    }
+    })
+
+
+def publish_live(state):
+    """Store and relay a live-game state (from the 星陣 userscript or screen sync)."""
     with LIVE_LOCK:
-        LIVE[live_id] = state
+        LIVE[state["liveId"]] = state
     HUB.broadcast("live", state)
 
 
@@ -397,6 +401,13 @@ class Engine:
 ENGINE = Engine(primary=True)    # live analysis (model chosen in the page)
 PRE = Engine(primary=False)      # whole-game preliminary pass (fast small model)
 
+try:   # screen sync (Windows only)
+    import screensync
+    SCREEN = screensync.ScreenSync(DATA, publish_live)
+except Exception as _e:   # pragma: no cover
+    SCREEN = None
+    print("[screen] 畫面同步無法使用：", _e, flush=True)
+
 
 def engine_for(which):
     """Pre-pass requests go to the helper engine, unless the main engine already
@@ -441,6 +452,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._events()
         if path == "/api/games":
             return self._json(200, list_games())
+        if path == "/api/screen/state":
+            return self._json(200, SCREEN.state() if SCREEN else {"status": "unavailable"})
+        if path == "/api/screen/preview":   # the last capture of the 野狐 window (local only)
+            png = SCREEN.preview_png() if SCREEN else None
+            if not png:
+                return self._json(404, {"error": "no preview"})
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(png)
+            return
         if path.startswith("/api/games/"):
             key = path[len("/api/games/"):]
             rec = load_game(key) if KEY_RE.match(key) else None
@@ -472,6 +496,32 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json(503, {"error": str(e)})
             return self._json(200, {"ok": True})
+        if path.startswith("/api/screen/"):
+            if not SCREEN:
+                return self._json(503, {"error": "畫面同步無法使用"})
+            action = path[len("/api/screen/"):]
+            try:
+                if action == "detect":
+                    size = int(data.get("size", 19))
+                    hwnd = data.get("hwnd")
+                    if size not in (9, 13, 19) or (hwnd is not None and not isinstance(hwnd, int)):
+                        raise ValueError("bad detect request")
+                    return self._json(200, SCREEN.detect(hwnd, size))
+                if action == "calibrate":
+                    box = data.get("box")
+                    size = int(data.get("size", 19))
+                    if not (isinstance(box, list) and len(box) == 4) or size not in (9, 13, 19):
+                        raise ValueError("bad calibrate request")
+                    return self._json(200, SCREEN.calibrate(box, size))
+                if action == "start":
+                    SCREEN.start(replay=bool(data.get("replay", True)))
+                    return self._json(200, SCREEN.state())
+                if action == "stop":
+                    SCREEN.stop()
+                    return self._json(200, SCREEN.state())
+            except (ValueError, RuntimeError) as e:
+                return self._json(400, {"error": str(e)})
+            return self._json(404, {"error": "not found"})
         if path == "/api/live":
             try:
                 update_live(data)
