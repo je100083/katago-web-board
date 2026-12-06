@@ -61,3 +61,7 @@ web/static/                 網頁（index.html、app.js、style.css）
 web/static/golaxy-bridge.user.js   星陣直播同步腳本（Tampermonkey）
 web/data/                   自動存檔（不納入版本控制）
 ```
+
+## 授權
+
+本專案以 [MIT License](LICENSE) 授權。KataGo 引擎與神經網路模型不包含在本專案中，請依各自的授權條款另行下載使用。
