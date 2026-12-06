@@ -1,0 +1,15 @@
+{
+  "_comment": "範例設定檔。第一次執行時會自動複製成 config.json，請把路徑改成你電腦上的位置。config.json 不會被 Git 追蹤。",
+  "katago": "C:\\KataGo\\katago-v1.18.1-opencl\\katago.exe",
+  "modelsDir": "C:\\KataGo\\models",
+  "defaultModel": "kata1-b18c384nbt-s9996604416-d4316597426.bin.gz",
+  "prepassModel": "b10-s114.txt.gz",
+  "analysisConfig": "analysis_web.cfg",
+  "searchThreads": {
+    "_comment": "每個局面的搜尋執行緒數，請依 'katago benchmark' 的建議值調整。沒列出的模型用 default。",
+    "default": 4,
+    "b10-s114.txt.gz": 8
+  },
+  "host": "127.0.0.1",
+  "port": 8765
+}

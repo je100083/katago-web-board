@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KataGo 棋盤</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <main class="board-col">
+    <div class="board-box">
+    <div class="board-stack">
+     <div class="board-top">
+      <button id="btnAnalyze" class="toggle on" data-act="analyze" title="停止／開始分析 (空白鍵)">停止分析</button>
+      <div id="liveBar" class="live-bar" hidden>
+        <span class="live-dot"></span>
+        <span id="liveText"></span>
+        <button id="liveBtn" data-act="live"></button>
+      </div>
+     </div>
+     <div class="board-inner">
+      <div class="vbar" title="黑方勝率（下）／白方勝率（上）">
+        <div id="vbBlack" class="vb-black" style="height:50%"></div>
+        <span id="vbW" class="vb-lbl vb-top">—</span>
+        <span id="vbB" class="vb-lbl vb-bot">—</span>
+        <span id="vbScore" class="vb-score" style="bottom:50%" hidden></span>
+      </div>
+      <svg id="board" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="棋盤">
+        <defs>
+          <radialGradient id="bst" cx=".36" cy=".3" r=".78">
+            <stop offset="0" stop-color="#6d6d70"/>
+            <stop offset=".32" stop-color="#2b2b2e"/>
+            <stop offset="1" stop-color="#040405"/>
+          </radialGradient>
+          <radialGradient id="wst" cx=".36" cy=".3" r=".85">
+            <stop offset="0" stop-color="#ffffff"/>
+            <stop offset=".55" stop-color="#eeeeea"/>
+            <stop offset="1" stop-color="#bcbcb6"/>
+          </radialGradient>
+        </defs>
+        <g id="layer"></g>
+      </svg>
+     </div>
+    </div>
+    </div>
+    <nav class="toolbar" aria-label="棋譜操作">
+      <button data-act="first" title="回到開局 (Home)">⏮</button>
+      <button data-act="back10" title="後退 10 手 (PageUp)">«</button>
+      <button data-act="back" title="上一手 (←)">‹</button>
+      <span id="moveNo" class="move-no">開局</span>
+      <button data-act="fwd" title="下一手 (→)">›</button>
+      <button data-act="fwd10" title="前進 10 手 (PageDown)">»</button>
+      <button data-act="last" title="到最後 (End)">⏭</button>
+      <span class="sep"></span>
+      <button data-act="pass" title="虛手">虛手</button>
+      <button data-act="ai" title="下 KataGo 的最佳著手 (Enter)">AI 落子</button>
+      <button data-act="del" title="刪除這一手及後續變化 (Delete)">刪除</button>
+    </nav>
+  </main>
+
+  <aside class="panel">
+    <header class="top">
+      <div class="brand">KataGo <span class="ver">v1.18.1</span></div>
+      <div id="status" class="chip">連線中…</div>
+    </header>
+    <div id="statusDetail" class="status-detail" hidden></div>
+
+    <section class="card">
+      <div class="card-title">勝率走勢 <span class="hint" id="graphHint">黑方勝率 · 點擊跳轉</span></div>
+      <canvas id="graph" height="120"></canvas>
+      <div id="batchProg" class="prog" hidden><div></div></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">對局評價
+        <label class="inline hint">判定依據
+          <select id="qualBy"><option value="score">目差損失</option><option value="winrate">勝率損失</option></select>
+        </label>
+      </div>
+      <table class="qual">
+        <thead><tr><th></th><th>⚫ 黑</th><th>⚪ 白</th></tr></thead>
+        <tbody id="qualBody"></tbody>
+      </table>
+      <div id="qualNote" class="hint small"></div>
+      <div id="worst" class="worst"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">候選手 <span class="hint" id="toMove"></span></div>
+      <div class="cand-scroll">
+        <table class="cands">
+          <thead><tr><th>著手</th><th>勝率</th><th>目差</th><th>計算量</th><th>變化</th></tr></thead>
+          <tbody id="candBody"><tr><td colspan="5" class="empty">尚無分析</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div id="gameInfo" class="game-info"></div>
+      <div id="branch" class="branch" hidden></div>
+      <div id="comment" class="comment" hidden></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">設定</div>
+      <div class="grid2">
+        <label>模型<select id="model"></select></label>
+        <label>計算量上限
+          <select id="maxVisits">
+            <option value="0">不限</option>
+            <option value="200">200</option>
+            <option value="500">500</option>
+            <option value="1000">1000</option>
+            <option value="3000">3000</option>
+            <option value="10000">10000</option>
+          </select>
+        </label>
+        <label>規則
+          <select id="rules">
+            <option value="japanese">日本規則</option>
+            <option value="chinese">中國規則</option>
+            <option value="korean">韓國規則</option>
+            <option value="aga">AGA</option>
+            <option value="tromp-taylor">Tromp-Taylor</option>
+            <option value="new-zealand">紐西蘭規則</option>
+          </select>
+        </label>
+        <label>貼目<input id="komi" type="number" step="0.5" min="-150" max="150"></label>
+        <label>棋盤樣式<select id="theme"></select></label>
+      </div>
+      <div class="toggles">
+        <label><input type="checkbox" id="optCands"> 候選手</label>
+        <label><input type="checkbox" id="optOwner"> 形勢（地盤）</label>
+        <label><input type="checkbox" id="optNums"> 手數</label>
+        <label><input type="checkbox" id="optCoords"> 座標</label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">棋譜 <span class="hint" id="saveState"></span></div>
+      <div class="btn-row history">
+        <select id="history"><option value="">最近的棋譜（含分析）</option></select>
+        <button data-act="delHistory" title="刪除選取的紀錄">刪除紀錄</button>
+      </div>
+      <div class="btn-row">
+        <button data-act="new">新對局</button>
+        <button data-act="open">開啟 SGF</button>
+        <button data-act="paste">貼上棋譜</button>
+        <button data-act="save">下載 SGF</button>
+      </div>
+      <div class="btn-row">
+        <button data-act="batch" id="btnBatch">全盤初步分析</button>
+        <label class="inline">每手 <select id="batchVisits">
+          <option>50</option><option>100</option><option>200</option><option selected>500</option><option>1000</option>
+        </select> 計算量</label>
+      </div>
+      <p class="hint small">載入棋譜後會自動先用快速的 b10 把整盤每一手都算一遍，畫出勝率曲線和對局評價，再用你選的模型（預設 b18）深入分析你正在看的那一手。也可以直接把 .sgf 檔拖到這個頁面。</p>
+    </section>
+  </aside>
+</div>
+
+<dialog id="pasteDlg">
+  <form method="dialog">
+    <h3>貼上 SGF 棋譜</h3>
+    <textarea id="pasteText" rows="10" placeholder="(;GM[1]FF[4]SZ[19]KM[6.5];B[pd];W[dp]...)"></textarea>
+    <div class="dlg-btns">
+      <button value="cancel">取消</button>
+      <button value="ok" class="primary">載入</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="newDlg">
+  <form method="dialog">
+    <h3>新對局</h3>
+    <div class="grid2">
+      <label>棋盤<select id="newSize"><option>19</option><option>13</option><option>9</option></select></label>
+      <label>讓子<select id="newHandi">
+        <option value="0">分先</option><option>2</option><option>3</option><option>4</option>
+        <option>5</option><option>6</option><option>7</option><option>8</option><option>9</option>
+      </select></label>
+      <label>規則<select id="newRules">
+        <option value="japanese">日本規則</option><option value="chinese">中國規則</option>
+        <option value="korean">韓國規則</option><option value="aga">AGA</option>
+      </select></label>
+      <label>貼目<input id="newKomi" type="number" step="0.5" value="6.5"></label>
+    </div>
+    <div class="dlg-btns">
+      <button value="cancel">取消</button>
+      <button value="ok" class="primary">開始</button>
+    </div>
+  </form>
+</dialog>
+
+<input type="file" id="fileInput" accept=".sgf,text/plain" hidden>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="dropHint">放開以載入 SGF</div>
+<script src="app.js"></script>
+</body>
+</html>

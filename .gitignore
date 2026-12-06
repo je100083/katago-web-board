@@ -1,0 +1,15 @@
+# KataGo engine binaries + OpenCL tuning cache (download from the official release)
+katago-v*/
+
+# Personal data: local paths (copy web/config.example.json), saved games / analyses, logs
+web/config.json
+web/data/
+web/logs/
+logs/
+
+# Python / editor leftovers
+__pycache__/
+*.pyc
+*.tmp
+.vscode/
+.idea/
