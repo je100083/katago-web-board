@@ -30,7 +30,19 @@ class Node {
     this.pre = null;            // preliminary-pass result from the fast model (b10)
     this.state = null;          // cached {board, caps}
     this.next = null;           // remembered child for "forward"
+    this.locked = false;        // part of the original record (SGF main line / live moves): cannot be deleted
   }
+}
+/* Lock the first `count` moves along the main line (children[0]); Infinity = the whole line. */
+function lockMainLine(count = Infinity) {
+  let k = 0;
+  for (let n = game.root; n.children.length && k < count; k++) { n = n.children[0]; n.locked = true; }
+}
+/* Number of locked moves at the start of the main line (saved with the record). */
+function lockedCount() {
+  let k = 0;
+  for (let n = game.root; n.children.length && n.children[0].locked; k++) n = n.children[0];
+  return k;
 }
 
 let game;
@@ -164,6 +176,7 @@ function switchSibling(d) {
 function deleteCurrent() {
   const cur = game.cur, p = cur.parent;
   if (!p) return toast('開局不能刪除');
+  if (cur.locked) return toast('這是棋譜的主線，不能刪除（只能刪除自己下的變化）');
   p.children.splice(p.children.indexOf(cur), 1);
   if (p.next === cur) p.next = null;
   markDirty();
@@ -883,6 +896,7 @@ async function openSGFText(text) {
   try { info = loadSGF(text); } catch (e) { return toast('無法讀取棋譜：' + e.message); }
   const rec = await fetchGame(game.key);
   if (rec) return loadRecord(game.key, rec, '這盤棋之前分析過，已恢復先前的分析');
+  lockMainLine();   // the file's own main line is the game record
   afterGameChange();
   markDirty();
   const nMoves = mainLine().length - 1;
@@ -955,7 +969,7 @@ function gamePayload() {
   return {
     meta: { title, moves },
     // v2: `an` = main-model results, `pre` = preliminary (b10) results
-    record: { v: 2, sgf: toSGF(), an: nodes.map((n) => packAn(n.analysis)), pre: nodes.map((n) => packAn(n.pre)), cur: nodes.indexOf(game.cur), moveOffset: game.moveOffset || 0 },
+    record: { v: 2, sgf: toSGF(), an: nodes.map((n) => packAn(n.analysis)), pre: nodes.map((n) => packAn(n.pre)), cur: nodes.indexOf(game.cur), moveOffset: game.moveOffset || 0, locked: lockedCount() },
   };
 }
 let dirty = false, saveTimer = null;
@@ -1001,6 +1015,9 @@ function loadRecord(key, rec, msg) {
   }
   game.cur = nodes[rec.cur] || game.root;
   game.moveOffset = rec.moveOffset || 0;
+  // Records saved before main-line locking: lock the whole main line, except for self-played games ('g' keys).
+  if (typeof rec.locked === 'number') lockMainLine(rec.locked);
+  else if (!String(key).startsWith('g')) lockMainLine();
   afterGameChange();
   if (msg) toast(msg);
   startBatch(true);   // fills in only the moves that still lack analysis
@@ -1089,6 +1106,7 @@ function applyLive(s, jump) {
     let ch = n.children.find((c) => c.move.c === mv.c && c.move.x === mv.x && c.move.y === mv.y);
     if (!ch) { ch = new Node(n, mv); n.children.unshift(ch); added++; }
     else if (n.children[0] !== ch) { n.children.splice(n.children.indexOf(ch), 1); n.children.unshift(ch); }
+    ch.locked = true;   // live moves are the game record
     n = ch;
   }
   game.liveTip = n;
