@@ -14,7 +14,7 @@ import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
@@ -409,6 +409,44 @@ except Exception as _e:   # pragma: no cover
     print("[screen] 畫面同步無法使用：", _e, flush=True)
 
 
+# Several board pages can analyse at once. Query ids look like "<page>:q12", so the
+# server knows which page owns which running query and can stop them when that page
+# goes away (tab closed, crashed, reloaded) -- otherwise an endless live query would
+# keep one of KataGo's analysis slots busy for nobody.
+ACTIVE = {}                 # page id -> {query id: engine}
+ACTIVE_LOCK = threading.Lock()
+
+
+def _page_of(qid):
+    return qid.split(":", 1)[0] if isinstance(qid, str) and ":" in qid else None
+
+
+def track_query(eng, data):
+    if data.get("action") == "terminate":
+        tid = data.get("terminateId")
+        page = _page_of(tid)
+        if page:
+            with ACTIVE_LOCK:
+                ACTIVE.get(page, {}).pop(tid, None)
+    elif "action" not in data:
+        qid = data.get("id")
+        page = _page_of(qid)
+        if page:
+            with ACTIVE_LOCK:
+                ACTIVE.setdefault(page, {})[qid] = eng
+
+
+def drop_page(page):
+    with ACTIVE_LOCK:
+        running = ACTIVE.pop(page, {})
+    for qid, eng in running.items():
+        try:
+            if eng.proc:
+                eng.send({"id": page + ":t-gone", "action": "terminate", "terminateId": qid})
+        except Exception:
+            pass
+
+
 def engine_for(which):
     """Pre-pass requests go to the helper engine, unless the main engine already
     runs the same model (then there is no point in a second process)."""
@@ -492,7 +530,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/send":
             which = "pre" if "engine=pre" in urlparse(self.path).query else "main"
             try:
-                engine_for(which).send(data)
+                eng = engine_for(which)
+                eng.send(data)
+                track_query(eng, data)
             except Exception as e:
                 return self._json(503, {"error": str(e)})
             return self._json(200, {"ok": True})
@@ -554,6 +594,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        page = (parse_qs(urlparse(self.path).query).get("page") or [None])[0]
+        if page is not None and not re.fullmatch(r"[a-z0-9]{1,16}", page):
+            page = None
         q = HUB.subscribe()
         try:
             first = "event: status\ndata: %s\n\n" % json.dumps(ENGINE.status_payload(), ensure_ascii=False)
@@ -573,6 +616,8 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             HUB.unsubscribe(q)
+            if page:
+                drop_page(page)   # that page is gone (or will re-request after reconnecting)
 
 
 class Server(ThreadingHTTPServer):

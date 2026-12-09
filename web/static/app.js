@@ -216,6 +216,11 @@ function playBest() {
 // ------------------------------------------------------------------ engine link
 let engineStatus = 'connecting';
 let qSeq = 0, liveId = null, reqTimer = null, analysisOn = true, batch = null, autoBatch = false;
+/* Every open page shares one KataGo, and the server sends every result to every page,
+   so query ids carry a per-page prefix: "<page>:q12" (live), "<page>:b13" (pre-pass), "<page>:t14" (terminate). */
+const PAGE_ID = Math.random().toString(36).slice(2, 8);
+const newId = (kind) => `${PAGE_ID}:${kind}${++qSeq}`;
+const isPreId = (id) => typeof id === 'string' && id.startsWith(PAGE_ID + ':b');
 let prepassModel = null, preStatus = { status: 'stopped', detail: '' };
 const idToNode = new Map();
 
@@ -246,18 +251,19 @@ function buildQuery(node, id) {
 }
 function stopLive() {
   if (!liveId) return;
-  send({ id: 't' + (++qSeq), action: 'terminate', terminateId: liveId });
+  send({ id: newId('t'), action: 'terminate', terminateId: liveId });
   liveId = null;
 }
 function requestAnalysis() {
   clearTimeout(reqTimer);
   reqTimer = setTimeout(() => {
     stopLive();
-    if (!analysisOn || engineStatus !== 'ready' || document.hidden || batch) return scheduleRender();
+    // Pages keep analysing in the background, so several boards can be analysed at once.
+    if (!analysisOn || engineStatus !== 'ready' || batch) return scheduleRender();
     // Already analysed at least as deep as the current visit limit: keep it, don't recompute.
     const a = game.cur.analysis;
     if (prefs.maxVisits > 0 && a && a.rootInfo && a.rootInfo.visits >= prefs.maxVisits) return scheduleRender();
-    const id = 'q' + (++qSeq);
+    const id = newId('q');
     liveId = id;
     idToNode.set(id, game.cur);
     send(buildQuery(game.cur, id));
@@ -283,7 +289,7 @@ function onAnalysis(obj) {
   if (!node) return;
   // Keep the deepest result per model: a fresh search on a revisited move only
   // replaces the old one once it has searched further.
-  const slot = obj.id[0] === 'b' ? 'pre' : 'analysis';
+  const slot = isPreId(obj.id) ? 'pre' : 'analysis';
   const prev = node[slot];
   if (!prev || !prev.rootInfo || obj.rootInfo.visits >= prev.rootInfo.visits) {
     node[slot] = obj;
@@ -295,7 +301,7 @@ function onAnalysis(obj) {
    so the winrate graph and move-quality stats appear before any deep analysis. */
 function startBatch(auto, lineOverride) {
   if (batch) {   // cancel
-    send({ id: 't' + (++qSeq), action: 'terminate', terminateId: batch.id }, 'pre');
+    send({ id: newId('t'), action: 'terminate', terminateId: batch.id }, 'pre');
     return finishBatch(false);
   }
   // Runs on the separate fast pre-pass engine (b10), which the server starts on demand.
@@ -309,7 +315,7 @@ function startBatch(auto, lineOverride) {
     return requestAnalysis();
   }
   stopLive();
-  batch = { id: 'b' + (++qSeq), line, done: 0, total: turns.length, quiet: turns.length <= 3 };
+  batch = { id: newId('b'), line, done: 0, total: turns.length, quiet: turns.length <= 3 };
   const q = buildQuery(line[line.length - 1], batch.id);
   q.analyzeTurns = turns;
   q.maxVisits = prefs.batchVisits;
@@ -362,7 +368,7 @@ function setStatus(s) {
   if (s.status !== 'ready' && batch && s.model === prepassModel) finishBatch(false);
 }
 function connect() {
-  const es = new EventSource('/api/events');
+  const es = new EventSource('/api/events?page=' + PAGE_ID);
   es.addEventListener('status', (e) => setStatus(JSON.parse(e.data)));
   es.addEventListener('analysis', (e) => onAnalysis(JSON.parse(e.data)));
   es.addEventListener('live', (e) => onLive(JSON.parse(e.data)));
@@ -371,7 +377,11 @@ function connect() {
     if (preStatus.status === 'error') { toast('初步分析引擎：' + preStatus.detail); if (batch) finishBatch(false); }
     scheduleRender();
   });
-  es.onerror = () => { setStatus({ status: 'connecting', detail: '與本機伺服器的連線中斷，重新連線中…' }); };
+  es.onerror = () => {
+    // The server stops this page's queries when the connection drops; redo them after reconnecting.
+    if (batch) { batchQueued = null; finishBatch(false); autoBatch = true; }
+    setStatus({ status: 'connecting', detail: '與本機伺服器的連線中斷，重新連線中…' });
+  };
 }
 async function loadState() {
   try {
@@ -1521,10 +1531,19 @@ window.addEventListener('drop', (e) => {
   if (f) openFile(f);
 });
 
+// A hidden page keeps analysing (several boards at once); just save, and redraw when shown again.
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { stopLive(); flushSave(); } else requestAnalysis();
+  if (document.hidden) flushSave(); else scheduleRender();
 });
-window.addEventListener('pagehide', flushSave);
+/* Closing / reloading this page: stop ITS queries so they don't keep a KataGo slot busy
+   while other pages are still open. (sendBeacon still gets through during unload.) */
+function terminateOnUnload() {
+  const beacon = (obj, engine) => navigator.sendBeacon('/api/send' + (engine === 'pre' ? '?engine=pre' : ''),
+    new Blob([JSON.stringify(obj)], { type: 'application/json' }));
+  if (liveId) { beacon({ id: newId('t'), action: 'terminate', terminateId: liveId }); liveId = null; }
+  if (batch) beacon({ id: newId('t'), action: 'terminate', terminateId: batch.id }, 'pre');
+}
+window.addEventListener('pagehide', () => { flushSave(); terminateOnUnload(); });
 window.addEventListener('resize', scheduleRender);
 
 $('#history').addEventListener('change', (e) => openHistory(e.target.value));
