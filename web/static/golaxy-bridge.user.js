@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         星陣直播 → 本機 KataGo 棋盤
 // @namespace    http://127.0.0.1:8765/
-// @version      1.0.0
+// @version      1.0.1
 // @description  把你正在星陣網頁上觀看的直播棋步，轉送到本機的 KataGo 網頁棋盤。只讀取星陣頁面本來就會收到的資料，不會對星陣多發任何請求，也不會讀取或轉送你的登入資訊。
 // @match        https://19x19.com/*
 // @match        https://www.19x19.com/*
@@ -17,7 +17,8 @@
   // 本機 KataGo 網頁棋盤的位址（與 web/config.json 的 port 相同）
   const LOCAL = 'http://127.0.0.1:8765/api/live';
   // 星陣直播頁每 10 秒左右會向這個網址要一次「這盤棋目前的棋步」
-  const SITUATION = /\/api\/engine\/golives\/situation\/(\d+)/;
+  // （api.19x19.com/api/engine/golives/situation/<id>；登入後可能改用 .../golives/cache/situation/<id>）
+  const SITUATION = /\/api\/engine\/golives\/(?:cache\/)?situation\/(\d+)/;
 
   const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   let lastSig = '', lastSent = 0, badge = null;
@@ -59,6 +60,7 @@
     });
   }
 
+  // ok: true = synced (green), false = failed (red), 'wait' = script running, no moves yet (grey)
   function show(ok, text) {
     if (!document.body) return;
     if (!badge) {
@@ -67,9 +69,17 @@
         'font:13px/1.4 "Microsoft JhengHei",sans-serif;color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.4);pointer-events:none';
       document.body.appendChild(badge);
     }
-    badge.style.background = ok ? 'rgba(20,120,60,.92)' : 'rgba(170,40,40,.92)';
-    badge.textContent = (ok ? '● 已同步到本機 KataGo：' : '● 同步失敗：') + text;
+    badge.dataset.state = ok === 'wait' ? 'wait' : ok ? 'ok' : 'err';
+    badge.style.background = ok === 'wait' ? 'rgba(80,80,80,.92)' : ok ? 'rgba(20,120,60,.92)' : 'rgba(170,40,40,.92)';
+    badge.textContent = (ok === 'wait' ? '● 本機 KataGo 同步腳本已啟用：' : ok ? '● 已同步到本機 KataGo：' : '● 同步失敗：') + text;
   }
+
+  // On a live game page, show right away that the script is running (before the first poll arrives).
+  setInterval(() => {
+    const onLive = /\/live\/(data|list)\//.test(location.pathname);
+    if (onLive && !badge) show('wait', '等待星陣傳來棋步…');
+    else if (!onLive && badge && badge.dataset.state === 'wait') { badge.remove(); badge = null; }
+  }, 2000);
 
   // Watch the page's own requests; add nothing of our own.
   const P = W.XMLHttpRequest.prototype, open = P.open, send = P.send;
