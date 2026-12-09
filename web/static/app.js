@@ -196,12 +196,26 @@ function shown(node) {
    the quick pre-pass gets corrected by deeper analysis. Otherwise the pre-pass is used. */
 const deepEnough = (n) => !!(n.analysis && n.analysis.rootInfo &&
   (!n.pre || !n.pre.rootInfo || n.analysis.rootInfo.visits >= Math.min(n.pre.rootInfo.visits, 100)));
-function evalPair(node) {
+const modelShort = (m) => ((m || '').match(/b\d+/) || ['主模型'])[0];
+/* Returns [before, after, source label]. Deep-analysis results (node.deep[visits], see
+   「深度解析」) win, at the highest visit level that BOTH positions reached with the
+   same model, so the label only moves up a level once both ends have been redone.
+   `level` asks for exactly that deep level (used to pick key moves). */
+function evalPair(node, level) {
   const pa = node.parent;
   if (!pa) return null;
-  if (deepEnough(node) && deepEnough(pa)) return [pa.analysis, node.analysis];
-  if (node.pre && pa.pre) return [pa.pre, node.pre];
-  if (node.analysis && pa.analysis) return [pa.analysis, node.analysis];
+  const atLevel = (lv) => {
+    const a = pa.deep && pa.deep[lv], b = node.deep && node.deep[lv];
+    return a && b && a.rootInfo && b.rootInfo && a.model === b.model ? [a, b, `${modelShort(a.model)}・${lv}`] : null;
+  };
+  if (level) return atLevel(level);
+  if (node.deep && pa.deep) {
+    const lvs = Object.keys(node.deep).filter((k) => pa.deep[k]).map(Number).sort((x, y) => y - x);
+    for (const lv of lvs) { const r = atLevel(lv); if (r) return r; }
+  }
+  if (deepEnough(node) && deepEnough(pa)) return [pa.analysis, node.analysis, '主模型深入分析'];
+  if (node.pre && pa.pre) return [pa.pre, node.pre, preName() + ' 初步分析'];
+  if (node.analysis && pa.analysis) return [pa.analysis, node.analysis, '主模型'];
   return null;
 }
 const graphEval = (node) => node.pre || node.analysis;
@@ -259,7 +273,7 @@ function requestAnalysis() {
   reqTimer = setTimeout(() => {
     stopLive();
     // Pages keep analysing in the background, so several boards can be analysed at once.
-    if (!analysisOn || engineStatus !== 'ready' || batch) return scheduleRender();
+    if (!analysisOn || engineStatus !== 'ready' || batch || deep) return scheduleRender();
     // Already analysed at least as deep as the current visit limit: keep it, don't recompute.
     const a = game.cur.analysis;
     if (prefs.maxVisits > 0 && a && a.rootInfo && a.rootInfo.visits >= prefs.maxVisits) return scheduleRender();
@@ -272,9 +286,11 @@ function requestAnalysis() {
 function onAnalysis(obj) {
   if (obj.error) {
     if (obj.id === liveId || (batch && obj.id === batch.id)) toast('KataGo：' + obj.error);
+    if (deep && obj.id === deep.id) stopDeep('深度解析出錯：' + obj.error);
     return;
   }
   if (!obj.rootInfo) return;   // terminate acks, warnings, etc.
+  if (deep && obj.id === deep.id) return onDeepResult(obj);
   let node;
   if (batch && obj.id === batch.id) {
     node = batch.line[obj.turnNumber];
@@ -344,9 +360,153 @@ function finishBatch(done) {
   batchQueued = done ? batchQueued : null;
   $('#btnBatch').textContent = '全盤初步分析';
   setTimeout(() => { $('#batchProg').hidden = true; }, done ? 800 : 0);
-  if (done && !quiet) toast('全盤初步分析完成，開始深入分析目前這一手');
+  if (done && !quiet && !deep) toast('全盤初步分析完成，開始深入分析目前這一手');
+  scheduleRender();
+  if (deep && deep.stage === 1) {   // stage 1 of 深度解析 was this pre-pass
+    if (done) setTimeout(deepNext, 0); else stopDeep('初步分析被中止，深度解析已停止');
+    return;
+  }
+  requestAnalysis();
+}
+
+// ------------------------------------------------------------------ 深度解析 (deep review)
+/* Three stages over the line being viewed, every result kept, labels updated as it goes:
+     1. b10 pre-pass (prefs.batchVisits) for the whole line -- the usual 全盤初步分析
+     2. main model (b18), DEEP.mid visits for every position
+     3. main model, DEEP.high visits, only for key moves (both the position before and after)
+   Results are stored per visit level in node.deep[visits] (tagged with the model), so a
+   move's label compares two searches of the same depth. KataGo can't resume a search, so
+   stage 3 starts from scratch -- that's why it's limited to the moves that matter. */
+const DEEP = { mid: 1000, high: 5000 };
+let deep = null, mainModel = null;
+const hasDeep = (n, lv, model) => !!(n.deep && n.deep[lv] && n.deep[lv].model === model);
+
+function toggleDeep() {
+  if (deep) return stopDeep('已停止深度解析（算完的部分都保留了，再按一次會接著算）');
+  if (engineStatus !== 'ready' || !mainModel) return toast('KataGo 還沒就緒');
+  const line = mainLine();
+  if (line.length < 2) return toast('還沒有棋步可以分析');
+  stopLive();
+  deep = { line, stage: 0, model: mainModel, id: null, keys: null, started: Date.now() };
+  $('#btnDeep').textContent = '停止深度解析';
+  $('#deepBox').hidden = false;
+  deepNext();
+}
+function deepNext() {
+  const d = deep;
+  if (!d) return;
+  const line = d.line;
+  if (d.stage < 1) {
+    d.stage = 1;
+    if (batch) return updateDeepUI();   // a pre-pass is already running: finishBatch calls us back
+    const need = line.some((n) => !(n.pre && n.pre.rootInfo && n.pre.rootInfo.visits >= prefs.batchVisits));
+    if (need) { startBatch(true, line); return updateDeepUI(); }
+  }
+  if (d.stage < 2) {
+    d.stage = 2;
+    if (runDeep(line.map((_, i) => i), DEEP.mid)) return;
+  }
+  if (d.stage < 3) {
+    d.stage = 3;
+    d.keys = pickKeyMoves(line);
+    const turns = new Set();
+    for (const i of d.keys) { turns.add(i - 1); turns.add(i); }
+    if (runDeep([...turns].sort((a, b) => a - b), DEEP.high)) return;
+  }
+  finishDeep();
+}
+/* Send one query covering every turn still missing this level. false = nothing to do. */
+function runDeep(allTurns, level) {
+  const d = deep;
+  const turns = allTurns.filter((i) => i >= 0 && !hasDeep(d.line[i], level, d.model));
+  if (!turns.length) return false;
+  Object.assign(d, { level, id: newId('d'), done: 0, total: turns.length, t0: Date.now() });
+  const q = buildQuery(d.line[d.line.length - 1], d.id);
+  q.analyzeTurns = turns;
+  q.maxVisits = level;
+  delete q.reportDuringSearchEvery;   // final results only
+  send(q);
+  updateDeepUI();
+  return true;
+}
+function onDeepResult(obj) {
+  const d = deep, node = d.line[obj.turnNumber];
+  if (node) {
+    obj.model = d.model;
+    (node.deep || (node.deep = {}))[d.level] = obj;
+    // also the position's displayed analysis, if this search went deeper
+    if (!node.analysis || !node.analysis.rootInfo || obj.rootInfo.visits >= node.analysis.rootInfo.visits) node.analysis = obj;
+    markDirty();
+  }
+  d.done++;
+  updateDeepUI();
+  scheduleRender();
+  if (d.done >= d.total) deepNext();
+}
+/* Moves worth a 5000-visit second look, judged on the stage-2 (DEEP.mid) results:
+   already 不佳/惡手, close to the 一般|不佳 or 不佳|惡手 border (could become / stop being
+   a mistake), or a big swing either way. Flips between 一選/好手/一般 are left alone --
+   in a real game that was most moves (top candidates are often within a few tenths). */
+function pickKeyMoves(line) {
+  const wr = prefs.qualBy === 'winrate', th = THRESH[prefs.qualBy];
+  const keys = [];
+  for (let i = 1; i < line.length; i++) {
+    const nd = line[i];
+    if (!nd.move) continue;
+    const ev = moveEval(nd, DEEP.mid);
+    if (!ev) continue;
+    const loss = wr ? ev.wrLoss : ev.scoreLoss;
+    const bad = ev.cls >= 3;                                                       // 不佳 / 惡手
+    const border = [th[1], th[2]].some((t) => Math.abs(loss - t) <= t * 0.3);      // near a mistake border
+    const swing = Math.abs(ev.wrLoss) >= 0.1 || Math.abs(ev.scoreLoss) >= th[2];  // big change either way
+    if (bad || border || swing) keys.push(i);
+  }
+  return keys;
+}
+function stopDeep(msg) {
+  const d = deep;
+  if (!d) return;
+  deep = null;
+  if (d.id && d.stage >= 2) send({ id: newId('t'), action: 'terminate', terminateId: d.id });
+  if (d.stage === 1 && batch) startBatch();   // cancel its pre-pass too
+  $('#btnDeep').textContent = '深度解析';
+  updateDeepUI();
+  if (msg) toast(msg);
   scheduleRender();
   requestAnalysis();
+}
+function finishDeep() {
+  const d = deep;
+  deep = null;
+  $('#btnDeep').textContent = '深度解析';
+  const mins = Math.round((Date.now() - d.started) / 60000);
+  $('#deepStatus').textContent = `深度解析完成：全盤 ${modelShort(d.model)} 每手 ${DEEP.mid}，` +
+    `關鍵手 ${d.keys ? d.keys.length : 0} 手加算到 ${DEEP.high}（約 ${mins} 分鐘）。`;
+  $('#deepProg').hidden = true;
+  toast('深度解析完成');
+  scheduleRender();
+  requestAnalysis();
+}
+function updateDeepUI() {
+  const d = deep;
+  if (!d) { $('#deepProg').hidden = true; if (!$('#deepStatus').textContent.startsWith('深度解析完成')) $('#deepBox').hidden = true; return; }
+  $('#deepBox').hidden = false;
+  let txt;
+  if (d.stage === 1) {
+    txt = `第 1/3 階段：${preName()} 初步分析全盤…`;
+    $('#deepProg').hidden = true;
+  } else {
+    const what = d.stage === 2 ? `全盤每手 ${d.level}` : `關鍵手 ${d.keys.length} 手（${d.total} 個局面）每手 ${d.level}`;
+    let eta = '';
+    if (d.done >= 2) {
+      const left = Math.round((Date.now() - d.t0) / d.done * (d.total - d.done) / 60000);
+      eta = left < 1 ? ' · 不到 1 分鐘' : ` · 本階段剩約 ${left} 分鐘`;
+    }
+    txt = `第 ${d.stage}/3 階段：${modelShort(d.model)} ${what} · ${d.done}/${d.total}${eta}`;
+    $('#deepProg').hidden = false;
+    $('#deepProg div').style.width = (100 * d.done / d.total) + '%';
+  }
+  $('#deepStatus').textContent = txt;
 }
 
 function setStatus(s) {
@@ -360,6 +520,8 @@ function setStatus(s) {
   det.hidden = !s.detail;
   det.textContent = s.detail || '';
   if (s.model && $('#model').value !== s.model) $('#model').value = s.model;
+  if (s.model) mainModel = s.model;
+  if (s.status !== 'ready' && deep && deep.stage >= 2) stopDeep('KataGo 重新啟動，深度解析已停止（再按一次會接著算）');
   if (s.status === 'ready' && prev !== 'ready') {
     liveId = null;
     if (autoBatch) { autoBatch = false; startBatch(true); } else requestAnalysis();
@@ -418,10 +580,10 @@ const QUAL = [
 const THRESH = { score: [0.5, 1.5, 4], winrate: [0.02, 0.05, 0.12] };
 /* Compare the position before the move (parent) with the position after it (node),
    from the mover's point of view. */
-function moveEval(node) {
-  const pair = node.move ? evalPair(node) : null;
+function moveEval(node, level) {
+  const pair = node.move ? evalPair(node, level) : null;
   if (!pair) return null;
-  const [pa, ca] = pair;
+  const [pa, ca, src] = pair;
   if (!pa.rootInfo || !ca.rootInfo) return null;
   const sgn = node.move.c === 'B' ? 1 : -1;
   const scoreLoss = sgn * (pa.rootInfo.scoreLead - ca.rootInfo.scoreLead);
@@ -432,7 +594,7 @@ function moveEval(node) {
   const th = THRESH[prefs.qualBy];
   // 0 一選 (KataGo's own first choice), then 1 好手 / 2 一般 / 3 不佳 / 4 惡手 by loss
   const cls = isTop ? 0 : loss <= th[0] ? 1 : loss <= th[1] ? 2 : loss <= th[2] ? 3 : 4;
-  return { scoreLoss, wrLoss, isTop, cls, best, deep: pa === node.parent.analysis };
+  return { scoreLoss, wrLoss, isTop, cls, best, src, pa };
 }
 const lossText = (ev) => (prefs.qualBy === 'winrate'
   ? `勝率 −${Math.max(0, ev.wrLoss * 100).toFixed(1)}%`
@@ -665,7 +827,7 @@ function renderPanel() {
   if (ev) {
     h += `<div class="eval-line">這一手：<span class="badge" style="background:${QUAL[ev.cls].color}">${QUAL[ev.cls].name}</span> ` +
          `${lossText(ev)}` + (!ev.isTop && ev.best ? ` · AI 推薦 ${ev.best}` : '') +
-         `<span class="muted">（${ev.deep ? '依主模型深入分析' : '依 ' + preName() + ' 初步分析'}）</span></div>`;
+         `<span class="muted">（依 ${ev.src}）</span></div>`;
   }
   $('#gameInfo').innerHTML = h;
 
@@ -975,6 +1137,22 @@ function unpackAn(p) {
     ownership: p.o ? p.o.map((v) => v / 100) : undefined,
   };
 }
+/* 深度解析 results: {visits: analysis} per node, saved without ownership (only the label needs them). */
+function packDeep(dp) {
+  if (!dp) return null;
+  const out = {};
+  for (const [lv, a] of Object.entries(dp)) {
+    const p = packAn({ ...a, ownership: undefined });
+    if (p) { p.md = a.model; out[lv] = p; }
+  }
+  return out;
+}
+function unpackDeep(p) {
+  if (!p) return null;
+  const out = {};
+  for (const [lv, a] of Object.entries(p)) { const u = unpackAn(a); if (u) { u.model = a.md; out[lv] = u; } }
+  return Object.keys(out).length ? out : null;
+}
 function gamePayload() {
   const nodes = dfsNodes();
   if (nodes.length < 2) return null;   // nothing played yet
@@ -985,7 +1163,8 @@ function gamePayload() {
   return {
     meta: { title, moves },
     // v2: `an` = main-model results, `pre` = preliminary (b10) results
-    record: { v: 2, sgf: toSGF(), an: nodes.map((n) => packAn(n.analysis)), pre: nodes.map((n) => packAn(n.pre)), cur: nodes.indexOf(game.cur), moveOffset: game.moveOffset || 0, locked: lockedCount() },
+    record: { v: 2, sgf: toSGF(), an: nodes.map((n) => packAn(n.analysis)), pre: nodes.map((n) => packAn(n.pre)), cur: nodes.indexOf(game.cur), moveOffset: game.moveOffset || 0, locked: lockedCount(),
+              ...(nodes.some((n) => n.deep) ? { dp: nodes.map((n) => packDeep(n.deep)) } : {}) },
   };
 }
 let dirty = false, saveTimer = null;
@@ -1028,6 +1207,7 @@ function loadRecord(key, rec, msg) {
   } else {
     (rec.an || []).forEach((p, i) => { if (nodes[i] && p) nodes[i].analysis = unpackAn(p); });
     (rec.pre || []).forEach((p, i) => { if (nodes[i] && p) nodes[i].pre = unpackAn(p); });
+    (rec.dp || []).forEach((p, i) => { if (nodes[i] && p) nodes[i].deep = unpackDeep(p); });
   }
   game.cur = nodes[rec.cur] || game.root;
   game.moveOffset = rec.moveOffset || 0;
@@ -1421,6 +1601,8 @@ function newGame(size, komi, rules, handi) {
 }
 function afterGameChange() {
   idToNode.clear();
+  if (deep) stopDeep(null);   // it belonged to the previous game
+  $('#deepBox').hidden = true; $('#deepStatus').textContent = '';
   if (batch) startBatch();   // cancels
   $('#saveState').textContent = '';
   $('#komi').value = game.komi;
@@ -1456,7 +1638,7 @@ const ACTIONS = {
   new: () => { $('#newRules').value = prefs.rules; $('#newKomi').value = prefs.komi; $('#newDlg').showModal(); },
   open: () => $('#fileInput').click(),
   paste: () => { $('#pasteText').value = ''; $('#pasteDlg').showModal(); },
-  save: download, batch: startBatch, delHistory: deleteHistory, live: openLive,
+  save: download, batch: startBatch, deep: toggleDeep, delHistory: deleteHistory, live: openLive,
   screenSetup: () => { $('#screenDlg').showModal(); detectFox(); },
   screenToggle: toggleScreen,
 };
