@@ -190,11 +190,16 @@ function shown(node) {
   if (a && (!p || a.rootInfo.visits >= Math.min(p.rootInfo.visits, 100))) return a;
   return p || a;
 }
-/* Values for the graph and move-quality stats come from ONE model, so a b18 number
-   is never compared with a b10 number. The pre-pass covers every move, so prefer it. */
+/* Move-quality values come from ONE model, so a b18 number is never compared with a
+   b10 number. The main model (b18) is used once BOTH positions (before and after the
+   move) have a deep enough b18 result -- the same rule as shown() -- so a label from
+   the quick pre-pass gets corrected by deeper analysis. Otherwise the pre-pass is used. */
+const deepEnough = (n) => !!(n.analysis && n.analysis.rootInfo &&
+  (!n.pre || !n.pre.rootInfo || n.analysis.rootInfo.visits >= Math.min(n.pre.rootInfo.visits, 100)));
 function evalPair(node) {
   const pa = node.parent;
   if (!pa) return null;
+  if (deepEnough(node) && deepEnough(pa)) return [pa.analysis, node.analysis];
   if (node.pre && pa.pre) return [pa.pre, node.pre];
   if (node.analysis && pa.analysis) return [pa.analysis, node.analysis];
   return null;
@@ -417,7 +422,7 @@ function moveEval(node) {
   const th = THRESH[prefs.qualBy];
   // 0 一選 (KataGo's own first choice), then 1 好手 / 2 一般 / 3 不佳 / 4 惡手 by loss
   const cls = isTop ? 0 : loss <= th[0] ? 1 : loss <= th[1] ? 2 : loss <= th[2] ? 3 : 4;
-  return { scoreLoss, wrLoss, isTop, cls, best };
+  return { scoreLoss, wrLoss, isTop, cls, best, deep: pa === node.parent.analysis };
 }
 const lossText = (ev) => (prefs.qualBy === 'winrate'
   ? `勝率 −${Math.max(0, ev.wrLoss * 100).toFixed(1)}%`
@@ -649,7 +654,8 @@ function renderPanel() {
   const ev = cur.move ? moveEval(cur) : null;
   if (ev) {
     h += `<div class="eval-line">這一手：<span class="badge" style="background:${QUAL[ev.cls].color}">${QUAL[ev.cls].name}</span> ` +
-         `${lossText(ev)}` + (!ev.isTop && ev.best ? ` · AI 推薦 ${ev.best}` : '') + '</div>';
+         `${lossText(ev)}` + (!ev.isTop && ev.best ? ` · AI 推薦 ${ev.best}` : '') +
+         `<span class="muted">（${ev.deep ? '依主模型深入分析' : '依 ' + preName() + ' 初步分析'}）</span></div>`;
   }
   $('#gameInfo').innerHTML = h;
 
