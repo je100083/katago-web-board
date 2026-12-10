@@ -9,7 +9,7 @@ const UNLIMITED = 10000000;
 const prefs = (() => {
   const d = { showCands: true, showOwner: false, showNums: false, showCoords: true,
               maxVisits: 0, rules: 'japanese', komi: 6.5, batchVisits: 500, qualBy: 'score',
-              boardTheme: 'hinoki' };
+              boardTheme: 'hinoki', deepKeyMax: 20 };
   let p = d;
   try { p = Object.assign(d, JSON.parse(localStorage.getItem('kgweb') || '{}')); } catch (e) {}
   if (!p.v2) { p.batchVisits = 500; p.v2 = true; }   // new default for the preliminary pass
@@ -408,7 +408,7 @@ function deepNext() {
   }
   if (d.stage < 3) {
     d.stage = 3;
-    d.keys = pickKeyMoves(line);
+    ({ keys: d.keys, matched: d.matched } = pickKeyMoves(line));
     const turns = new Set();
     for (const i of d.keys) { turns.add(i - 1); turns.add(i); }
     if (runDeep([...turns].sort((a, b) => a - b), DEEP.high)) return;
@@ -446,10 +446,13 @@ function onDeepResult(obj) {
 /* Moves worth a 5000-visit second look, judged on the stage-2 (DEEP.mid) results:
    already 不佳/惡手, close to the 一般|不佳 or 不佳|惡手 border (could become / stop being
    a mistake), or a big swing either way. Flips between 一選/好手/一般 are left alone --
-   in a real game that was most moves (top candidates are often within a few tenths). */
+   in a real game that was most moves (top candidates are often within a few tenths).
+   At most prefs.deepKeyMax moves (0 = no limit), biggest loss first: those are the ones
+   listed under 問題手, so they are the ones worth double-checking.
+   Returns { keys: chosen move indexes in order, matched: how many qualified }. */
 function pickKeyMoves(line) {
   const wr = prefs.qualBy === 'winrate', th = THRESH[prefs.qualBy];
-  const keys = [];
+  const cands = [];
   for (let i = 1; i < line.length; i++) {
     const nd = line[i];
     if (!nd.move) continue;
@@ -459,9 +462,11 @@ function pickKeyMoves(line) {
     const bad = ev.cls >= 3;                                                       // 不佳 / 惡手
     const border = [th[1], th[2]].some((t) => Math.abs(loss - t) <= t * 0.3);      // near a mistake border
     const swing = Math.abs(ev.wrLoss) >= 0.1 || Math.abs(ev.scoreLoss) >= th[2];  // big change either way
-    if (bad || border || swing) keys.push(i);
+    if (bad || border || swing) cands.push({ i, prio: Math.abs(loss) });
   }
-  return keys;
+  const max = prefs.deepKeyMax > 0 ? prefs.deepKeyMax : Infinity;
+  const keys = cands.sort((a, b) => b.prio - a.prio).slice(0, max).map((c) => c.i).sort((a, b) => a - b);
+  return { keys, matched: cands.length };
 }
 function stopDeep(msg) {
   const d = deep;
@@ -481,7 +486,8 @@ function finishDeep() {
   $('#btnDeep').textContent = '深度解析';
   const mins = Math.round((Date.now() - d.started) / 60000);
   $('#deepStatus').textContent = `深度解析完成：全盤 ${modelShort(d.model)} 每手 ${DEEP.mid}，` +
-    `關鍵手 ${d.keys ? d.keys.length : 0} 手加算到 ${DEEP.high}（約 ${mins} 分鐘）。`;
+    `關鍵手 ${d.keys ? d.keys.length : 0} 手加算到 ${DEEP.high}` +
+    (d.keys && d.matched > d.keys.length ? `（共 ${d.matched} 手符合，上限 ${prefs.deepKeyMax} 手）` : '') + `，約 ${mins} 分鐘。`;
   $('#deepProg').hidden = true;
   toast('深度解析完成');
   scheduleRender();
@@ -496,7 +502,8 @@ function updateDeepUI() {
     txt = `第 1/3 階段：${preName()} 初步分析全盤…`;
     $('#deepProg').hidden = true;
   } else {
-    const what = d.stage === 2 ? `全盤每手 ${d.level}` : `關鍵手 ${d.keys.length} 手（${d.total} 個局面）每手 ${d.level}`;
+    const capped = d.keys && d.matched > d.keys.length ? `，共 ${d.matched} 手符合，取損失最大的 ${d.keys.length} 手` : '';
+    const what = d.stage === 2 ? `全盤每手 ${d.level}` : `關鍵手 ${d.keys.length} 手（${d.total} 個局面${capped}）每手 ${d.level}`;
     let eta = '';
     if (d.done >= 2) {
       const left = Math.round((Date.now() - d.t0) / d.done * (d.total - d.done) / 60000);
@@ -1680,6 +1687,8 @@ $('#model').addEventListener('change', async (e) => {
 $('#maxVisits').value = String(prefs.maxVisits);
 $('#maxVisits').addEventListener('change', (e) => { prefs.maxVisits = +e.target.value; savePrefs(); requestAnalysis(); });
 $('#batchVisits').value = String(prefs.batchVisits);
+$('#deepKeyMax').value = String(prefs.deepKeyMax);
+$('#deepKeyMax').addEventListener('change', (e) => { prefs.deepKeyMax = +e.target.value; savePrefs(); });
 $('#batchVisits').addEventListener('change', (e) => { prefs.batchVisits = +e.target.value; savePrefs(); });
 $('#qualBy').value = prefs.qualBy;
 $('#qualBy').addEventListener('change', (e) => { prefs.qualBy = e.target.value; savePrefs(); scheduleRender(); });

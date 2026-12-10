@@ -86,6 +86,10 @@
       <div id="worst" class="worst"></div>
       <div class="btn-row">
         <button data-act="deep" id="btnDeep" title="初步分析 → 主模型每手 1000 → 關鍵手每手 5000；可以中途停止，下次接著算">深度解析</button>
+        <label class="inline" title="第 3 階段（每手 5000）最多加算幾手；超過時取損失最大的">關鍵手上限 <select id="deepKeyMax">
+          <option value="10">10 手</option><option value="20">20 手</option><option value="30">30 手</option>
+          <option value="50">50 手</option><option value="0">不限</option>
+        </select></label>
       </div>
       <div id="deepBox" hidden>
         <div id="deepStatus" class="hint small"></div>
